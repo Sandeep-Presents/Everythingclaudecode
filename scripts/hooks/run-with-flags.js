@@ -11,29 +11,62 @@
 const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { StringDecoder } = require('string_decoder');
 const { isHookEnabled, isDryRun } = require('../lib/hook-flags');
 const { buildPreToolUseAdditionalContext } = require('./pretooluse-visible-output');
 
-const MAX_STDIN = 1024 * 1024;
+const DEFAULT_MAX_STDIN = 1024 * 1024;
+
+function resolveMaxStdin(value) {
+  if (value === undefined) return DEFAULT_MAX_STDIN;
+
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    process.stderr.write(
+      '[Hook] ECC_HOOK_INPUT_MAX_BYTES must be a positive safe integer; using the 1 MiB default\n'
+    );
+    return DEFAULT_MAX_STDIN;
+  }
+  if (parsed > DEFAULT_MAX_STDIN) {
+    process.stderr.write(
+      '[Hook] ECC_HOOK_INPUT_MAX_BYTES exceeds the 1 MiB safety maximum; clamping to 1 MiB\n'
+    );
+    return DEFAULT_MAX_STDIN;
+  }
+  return parsed;
+}
+
+const MAX_STDIN = resolveMaxStdin(process.env.ECC_HOOK_INPUT_MAX_BYTES);
 
 function readStdinRaw() {
   return new Promise(resolve => {
+    const decoder = new StringDecoder('utf8');
     let raw = '';
+    let acceptedBytes = 0;
+    let finished = false;
     let truncated = false;
-    process.stdin.setEncoding('utf8');
     process.stdin.on('data', chunk => {
-      if (raw.length < MAX_STDIN) {
-        const remaining = MAX_STDIN - raw.length;
-        raw += chunk.substring(0, remaining);
-        if (chunk.length > remaining) {
-          truncated = true;
-        }
-      } else {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const remaining = MAX_STDIN - acceptedBytes;
+      if (remaining <= 0) {
         truncated = true;
+        return;
       }
+
+      const accepted = buffer.subarray(0, remaining);
+      acceptedBytes += accepted.length;
+      raw += decoder.write(accepted);
+      if (accepted.length < buffer.length) truncated = true;
     });
-    process.stdin.on('end', () => resolve({ raw, truncated }));
-    process.stdin.on('error', () => resolve({ raw, truncated }));
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      const finalText = decoder.end();
+      if (!truncated) raw += finalText;
+      resolve({ raw, truncated });
+    };
+    process.stdin.once('end', finish);
+    process.stdin.once('error', finish);
   });
 }
 
@@ -68,7 +101,7 @@ function exitWithStdout(text, exitCode) {
   process.stderr.write('', exitWhenFlushed);
 }
 
-function resolveHookResult(raw, output) {
+function resolveHookResult(output) {
   if (typeof output === 'string' || Buffer.isBuffer(output)) {
     return { stdout: String(output), exitCode: 0 };
   }
@@ -83,23 +116,15 @@ function resolveHookResult(raw, output) {
     if (Object.prototype.hasOwnProperty.call(output, 'stdout')) {
       return { stdout: String(output.stdout ?? ''), exitCode };
     }
-    return { stdout: exitCode === 0 ? raw : '', exitCode };
+    return { stdout: '', exitCode };
   }
 
-  return { stdout: raw, exitCode: 0 };
+  return { stdout: '', exitCode: 0 };
 }
 
-function resolveLegacySpawnStdout(raw, result) {
+function resolveLegacySpawnStdout(result) {
   const stdout = typeof result.stdout === 'string' ? result.stdout : '';
-  if (stdout) {
-    return stdout;
-  }
-
-  if (Number.isInteger(result.status) && result.status === 0) {
-    return raw;
-  }
-
-  return '';
+  return stdout || '';
 }
 
 function getPluginRoot() {
@@ -131,20 +156,45 @@ function extractTargetContext(raw) {
   return result;
 }
 
+function escapeDiagnostic(value, maxLength = 160) {
+  const escapedTokens = Array.from(String(value), character => {
+    const codePoint = character.codePointAt(0);
+    if (codePoint > 0x1f && (codePoint < 0x7f || codePoint > 0x9f)) {
+      return character;
+    }
+    if (character === '\n') return '\\n';
+    if (character === '\r') return '\\r';
+    if (character === '\t') return '\\t';
+    return `\\x${codePoint.toString(16).padStart(2, '0')}`;
+  });
+
+  let escaped = '';
+  for (const token of escapedTokens) {
+    if (escaped.length + token.length > maxLength) {
+      return `${escaped}...`;
+    }
+    escaped += token;
+  }
+  return escaped;
+}
+
 // Build the [DryRun] preview line for stderr.
 
 function buildDryRunPreview(hookId, relScriptPath, profilesCsv, raw) {
   const ctx = extractTargetContext(raw);
-  const parts = [`[DryRun] Hook "${hookId}" would execute: ${relScriptPath}`, `(enabled=true, profiles=${profilesCsv || 'default'})`];
+  const parts = [
+    `[DryRun] Hook "${escapeDiagnostic(hookId)}" would execute: ${escapeDiagnostic(relScriptPath)}`,
+    `(enabled=true, profiles=${escapeDiagnostic(profilesCsv || 'default')})`
+  ];
 
   if (ctx.tool) {
-    parts.push(`tool=${ctx.tool}`);
+    parts.push(`tool=${escapeDiagnostic(ctx.tool, 64)}`);
   }
   if (ctx.filePath) {
-    parts.push(`target=${ctx.filePath}`);
+    parts.push('target=[redacted]');
   }
   if (ctx.command) {
-    parts.push(`command=${ctx.command}`);
+    parts.push('command=[redacted]');
   }
 
   return parts.join(' ') + '\n';
@@ -157,7 +207,7 @@ async function main() {
   // Oversized payloads: never echo the truncated string — a JSON document
   // cut mid-stream is treated by the harness as a hook failure, blocking the
   // tool call (#2222). Empty stdout + exit 0 means "no opinion", so
-  // pass-through paths fail open. The hook itself still runs and receives
+  // silent paths fail open. The hook itself still runs and receives
   // the truncated flag (run() context / ECC_HOOK_INPUT_TRUNCATED), so
   // security hooks like config-protection can still choose to block.
   const sanitizeEcho = text => (truncated && text === raw ? '' : text);
@@ -166,19 +216,19 @@ async function main() {
   }
 
   if (!hookId || !relScriptPath) {
-    exitWithStdout(sanitizeEcho(raw), 0);
+    exitWithStdout('', 0);
     return;
   }
 
   if (!isHookEnabled(hookId, { profiles: profilesCsv })) {
-    exitWithStdout(sanitizeEcho(raw), 0);
+    exitWithStdout('', 0);
     return;
   }
 
   if (isDryRun()) {
     const preview = buildDryRunPreview(hookId, relScriptPath, profilesCsv, raw);
     process.stderr.write(preview);
-    exitWithStdout(sanitizeEcho(raw), 0);
+    exitWithStdout('', 0);
     return;
   }
 
@@ -189,13 +239,13 @@ async function main() {
   // Prevent path traversal outside the plugin root
   if (!scriptPath.startsWith(resolvedRoot + path.sep)) {
     process.stderr.write(`[Hook] Path traversal rejected for ${hookId}: ${scriptPath}\n`);
-    exitWithStdout(sanitizeEcho(raw), 0);
+    exitWithStdout('', 0);
     return;
   }
 
   if (!fs.existsSync(scriptPath)) {
     process.stderr.write(`[Hook] Script not found for ${hookId}: ${scriptPath}\n`);
-    exitWithStdout(sanitizeEcho(raw), 0);
+    exitWithStdout('', 0);
     return;
   }
 
@@ -231,11 +281,11 @@ async function main() {
         truncated,
         maxStdin: MAX_STDIN
       });
-      const result = resolveHookResult(raw, output);
+      const result = resolveHookResult(output);
       exitWithStdout(sanitizeEcho(result.stdout), result.exitCode);
     } catch (runErr) {
       process.stderr.write(`[Hook] run() error for ${hookId}: ${runErr.message}\n`);
-      exitWithStdout(sanitizeEcho(raw), 0);
+      exitWithStdout('', 0);
     }
     return;
   }
@@ -256,7 +306,7 @@ async function main() {
     timeout: 30000
   });
 
-  const legacyStdout = sanitizeEcho(resolveLegacySpawnStdout(raw, result));
+  const legacyStdout = sanitizeEcho(resolveLegacySpawnStdout(result));
   if (result.stderr) process.stderr.write(result.stderr);
 
   if (result.error || result.signal || result.status === null) {
